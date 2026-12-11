@@ -80,42 +80,255 @@ const LEVELS = {
   hard: { label: "70–100", filter: (n) => n >= 70 && n <= 100 },
 };
 
-function normalize(str) {
-  return (str || "")
-    .toLowerCase()
-    .replace(/[\u064B-\u0652\u0670]/g, "")
-    .replace(/[^\p{L}\p{N}]/gu, "")
-    .trim();
+// ---------- Speech matching ----------
+// Approach: instead of asking "is this close to the target?", compare the
+// transcript against EVERY number in the current level and pick the nearest.
+// The answer is correct only if the target is the unique nearest number.
+// This prevents near-collisions (e.g. 31 vs 35) while tolerating spelling noise.
+
+// A few extra spellings for numbers whose usual spoken form differs from the
+// reference table (added by the app author, not part of the supplied list).
+const ALIASES = {
+  1: ["ek", "ایک"],
+  6: ["chhe", "che"],
+  90: ["nabbe"],
+  100: ["sau", "سو"],
+};
+
+function hasScript(s) {
+  return /[؀-ۿ]/.test(s || "");
 }
 
-// Levenshtein edit distance — lets us accept near-misses from accented or
-// imperfect speech recognition instead of requiring an exact match.
+function toAsciiDigits(s) {
+  return (s || "")
+    .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06F0))
+    .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660));
+}
+
+// Urdu script: strip diacritics/joiners, unify letter variants, drop spaces.
+function scriptKey(s) {
+  return (s || "")
+    .replace(/[ً-ٰٟۖ-ۭ‌‍]/g, "")
+    .replace(/[آأإٱ]/g, "ا")
+    .replace(/[يىېۓے]/g, "ی")
+    .replace(/[كڪ]/g, "ک")
+    .replace(/[ةۃ]/g, "ہ")
+    .replace(/ں/g, "ن")
+    .replace(/ھ/g, "")
+    .replace(/[^؀-ۿ]/g, "")
+    .replace(/[،؛؟٪-٭۔]/g, "");
+}
+
+// Roman Urdu: reduce to a coarse phonetic key, since spelling is not
+// standardized and speech engines vary (chaalees / chalis / chaleez ...).
+function romanKey(s) {
+  let t = (s || "").toLowerCase().replace(/[^a-z]/g, "");
+  t = t
+    .replace(/w/g, "v")
+    .replace(/q/g, "k")
+    .replace(/(th|dh|kh|gh|bh|ph|jh)/g, (m) => m[0]) // drop aspiration
+    .replace(/ai|ay|ei|ey/g, "e")
+    .replace(/au|aw|ou|ow/g, "o")
+    .replace(/aa/g, "a")
+    .replace(/ee|ii|ie|ea/g, "i")
+    .replace(/oo/g, "u")
+    .replace(/(.)\1+/g, "$1") // collapse doubled letters
+    .replace(/[eiy]/g, "i")
+    .replace(/[ou]/g, "u")
+    .replace(/([aiu])h/g, "$1"); // drop 'h' after a vowel (barah -> bara)
+  return t;
+}
+
 function editDistance(a, b) {
   const m = a.length, n = b.length;
   if (m === 0) return n;
   if (n === 0) return m;
-  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-  for (let i = 0; i <= m; i++) dp[i][0] = i;
-  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
   for (let i = 1; i <= m; i++) {
+    const cur = [i];
     for (let j = 1; j <= n; j++) {
-      dp[i][j] =
+      cur[j] =
         a[i - 1] === b[j - 1]
-          ? dp[i - 1][j - 1]
-          : 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+          ? prev[j - 1]
+          : 1 + Math.min(prev[j], cur[j - 1], prev[j - 1]);
     }
+    prev = cur;
   }
-  return dp[m][n];
+  return prev[n];
 }
 
-// Allow 1 edit for short words, 2 for longer ones — tolerant of accent-driven
-// mis-transcription without accepting a totally different word.
-function fuzzyMatch(a, b) {
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const maxLen = Math.max(a.length, b.length);
-  const threshold = maxLen <= 5 ? 1 : 2;
-  return editDistance(a, b) <= threshold;
+// Short keys must match exactly; longer ones tolerate 1-2 edits.
+function allowedEdits(len) {
+  return len <= 3 ? 0 : len <= 6 ? 1 : 2;
+}
+
+const VOCAB = {};
+NUMBERS.forEach(([n, urdu, roman]) => {
+  const extra = ALIASES[n] || [];
+  VOCAB[n] = {
+    script: [urdu, ...extra.filter(hasScript)].map(scriptKey).filter(Boolean),
+    roman: [roman, ...extra.filter((x) => !hasScript(x))].map(romanKey).filter(Boolean),
+  };
+});
+
+// Returns the single nearest number in `pool`, or null if nothing is close
+// enough or the nearest is a tie.
+function nearestNumber(alt, pool) {
+  const kind = hasScript(alt) ? "script" : "roman";
+  const key = kind === "script" ? scriptKey(alt) : romanKey(alt);
+  if (!key) return null;
+  let best = Infinity;
+  let winners = [];
+  for (const entry of pool) {
+    const n = entry[0];
+    let d = Infinity;
+    for (const k of VOCAB[n][kind]) {
+      const dd = editDistance(key, k);
+      if (dd <= allowedEdits(k.length)) d = Math.min(d, dd);
+    }
+    if (d < best) { best = d; winners = [n]; }
+    else if (d === best) winners.push(n);
+  }
+  if (best === Infinity || winners.length !== 1) return null;
+  return winners[0];
+}
+
+// Walk the recognizer's alternatives in ranked order. The first alternative
+// that clearly identifies a number decides the result.
+//   mode "ur": digit transcriptions count (the Urdu engine returns digits for
+//              spoken numbers). mode "en": digits are ambiguous (an English
+//              speaker produces them too), so they are never accepted.
+// Returns { verdict: "correct" | "wrong" | "unclear", said: number | null }
+function judge(alternatives, target, pool, mode) {
+  for (const alt of alternatives) {
+    const digits = toAsciiDigits(alt).replace(/[\s,]/g, "");
+    if (/^[0-9]+$/.test(digits)) {
+      if (mode !== "ur") continue;
+      const said = Number(digits);
+      return { verdict: said === target[0] ? "correct" : "wrong", said };
+    }
+    const n = nearestNumber(alt, pool);
+    if (n !== null) {
+      return { verdict: n === target[0] ? "correct" : "wrong", said: n };
+    }
+  }
+  return { verdict: "unclear", said: null };
+}
+
+// ---------- Practice: progress, weighting, helpers ----------
+const PROGRESS_KEY = "urduNums.progress.v1";
+
+// localStorage can be missing or throw (private mode, blocked site data), so
+// every access is wrapped and the app keeps working without it.
+function loadProgress() {
+  try {
+    const raw = window.localStorage.getItem(PROGRESS_KEY);
+    if (!raw) return {};
+    const p = JSON.parse(raw);
+    return p && typeof p === "object" && !Array.isArray(p) ? p : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveProgress(p) {
+  try {
+    window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(p));
+  } catch (e) {}
+}
+
+function clearProgress() {
+  try {
+    window.localStorage.removeItem(PROGRESS_KEY);
+  } catch (e) {}
+}
+
+// new = never attempted; known = 3+ self-rated correct in a row; else learning.
+function statusOf(rec) {
+  if (!rec || !rec.attempts) return "new";
+  return rec.streak >= 3 ? "known" : "learning";
+}
+
+// Higher weight = comes up sooner. Unseen numbers first, then frequently
+// missed ones; numbers answered correctly 3+ times in a row fade out but are
+// never removed completely.
+function pickWeight(rec) {
+  if (!rec || !rec.attempts) return 3;
+  const missRate = 1 - rec.correct / rec.attempts;
+  let w = 1 + 4 * missRate;
+  if (rec.streak === 0) w += 1; // the most recent attempt was a miss
+  if (rec.streak >= 3) w *= 0.3;
+  return Math.max(w, 0.2);
+}
+
+// Weighted random pick from `pool` (array of [n, urdu, roman]); never repeats
+// the previous number unless it is the only one available.
+function pickNext(pool, progress, lastN, rnd) {
+  const rand = rnd || Math.random;
+  if (!pool.length) return null;
+  const candidates = pool.length > 1 ? pool.filter((e) => e[0] !== lastN) : pool;
+  const weights = candidates.map((e) => pickWeight(progress[e[0]]));
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = rand() * total;
+  for (let i = 0; i < candidates.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return candidates[i];
+  }
+  return candidates[candidates.length - 1];
+}
+
+// 47 -> ۴۷ (Extended Arabic-Indic digits, as used with Urdu).
+function toUrduNumeral(n) {
+  return String(n).replace(/[0-9]/g, (d) => String.fromCharCode(0x06f0 + Number(d)));
+}
+
+// Records one self-rated attempt and returns the new progress object.
+function recordAttempt(progress, n, gotIt, now) {
+  const next = { ...progress };
+  const rec = { attempts: 0, correct: 0, streak: 0, ...(next[n] || {}) };
+  rec.attempts += 1;
+  if (gotIt) {
+    rec.correct += 1;
+    rec.streak += 1;
+  } else {
+    rec.streak = 0;
+  }
+  rec.lastSeenAt = now || new Date().toISOString();
+  next[n] = rec;
+  return next;
+}
+
+// Finds an installed Urdu text-to-speech voice, if the device has one. Many
+// phones do not, so the Listen button only appears when a voice exists.
+function useUrduVoice() {
+  const [voice, setVoice] = useState(null);
+  useEffect(() => {
+    const synth = window.speechSynthesis;
+    if (!synth) return undefined;
+    const find = () => {
+      const v = synth.getVoices().find((x) => /^ur([-_]|$)/i.test(x.lang));
+      setVoice(v || null);
+    };
+    find();
+    if (synth.addEventListener) synth.addEventListener("voiceschanged", find);
+    return () => {
+      if (synth.removeEventListener) synth.removeEventListener("voiceschanged", find);
+    };
+  }, []);
+  return voice;
+}
+
+function speakUrdu(text, voice) {
+  const synth = window.speechSynthesis;
+  if (!synth || !voice) return;
+  try {
+    synth.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = voice;
+    u.lang = voice.lang;
+    u.rate = 0.8;
+    synth.speak(u);
+  } catch (e) {}
 }
 
 function QuizTab({ tabBar }) {
@@ -124,6 +337,8 @@ function QuizTab({ tabBar }) {
   const [current, setCurrent] = useState(null);
   const [status, setStatus] = useState("idle");
   const [heard, setHeard] = useState("");
+  const [heardList, setHeardList] = useState([]);
+  const [said, setSaid] = useState(null);
   const [score, setScore] = useState(0);
   const [streak, setStreak] = useState(0);
   const [bestStreak, setBestStreak] = useState(0);
@@ -187,23 +402,12 @@ function QuizTab({ tabBar }) {
       const alternatives = Array.from(event.results[0]).map((r) => r.transcript);
       const target = current;
       if (!target) return;
-      const wordTargets = [normalize(target[1]), normalize(target[2])];
-      const isNumeric = (s) => /^[0-9]+$/.test(s);
-      // Only match against the Urdu word / its Roman-Urdu transliteration.
-      // A plain digit transcription (e.g. from saying the English number
-      // word, which Chrome auto-converts to "35") is never accepted as
-      // correct — otherwise the answer key could be said in English to
-      // cheat. But it's also not automatically wrong: the recognizer
-      // sometimes mishears a genuine Urdu attempt as digits. If every
-      // alternative is purely numeric, treat it as inconclusive — ask to
-      // retry rather than penalizing a possibly-correct answer.
-      const matched = alternatives.some((alt) => {
-        const normAlt = normalize(alt);
-        return wordTargets.some((t) => fuzzyMatch(normAlt, t));
-      });
-      const allNumeric = alternatives.every((alt) => isNumeric(normalize(alt)));
+      const mode = sttLang === "ur-PK" ? "ur" : "en";
+      const result = judge(alternatives, target, pool, mode);
       setHeard(alternatives[0]);
-      if (matched) {
+      setHeardList(alternatives);
+      setSaid(result.said);
+      if (result.verdict === "correct") {
         setAsked((a) => a + 1);
         setStatus("correct");
         setScore((s) => s + 1);
@@ -217,13 +421,13 @@ function QuizTab({ tabBar }) {
           setBestStreak((b) => Math.max(b, ns));
           return ns;
         });
-      } else if (allNumeric) {
-        // Inconclusive — don't count it against score or streak.
-        setStatus("inconclusive");
-      } else {
+      } else if (result.verdict === "wrong") {
         setAsked((a) => a + 1);
         setStatus("wrong");
         setStreak(0);
+      } else {
+        // Nothing matched clearly: don't count it for or against the player.
+        setStatus("inconclusive");
       }
     };
 
@@ -244,12 +448,14 @@ function QuizTab({ tabBar }) {
       recognition.abort();
     };
     // eslint-disable-next-line
-  }, [current, sttLang]);
+  }, [current, sttLang, pool]);
 
   const startListening = () => {
     if (!supported.current || !recognitionRef.current) return;
     setStatus("listening");
     setHeard("");
+    setHeardList([]);
+    setSaid(null);
     clearListenTimeout();
     timeoutRef.current = setTimeout(() => {
       try {
@@ -292,13 +498,21 @@ function QuizTab({ tabBar }) {
 
   const accuracy = asked > 0 ? Math.round((score / asked) * 100) : 0;
 
+  // Everything the recognizer returned, so a miss can be diagnosed on screen.
+  const heardText = heardList.join(" / ");
+  const onlyDigits =
+    heardList.length > 0 &&
+    heardList.every((a) => /^[0-9\s,]+$/.test(toAsciiDigits(a)));
+
   const statusCopy = {
     idle: "Tap the mic and say the number in Urdu",
     listening: "Listening…",
-    correct: `Correct — you said "${heard}"`,
-    wrong: `Not quite — you said "${heard}", expected ${current[1]} (${current[2]})`,
+    correct: `Correct — I heard "${heard}"`,
+    wrong: `Not quite — I heard "${heardText}"${said !== null ? ` (read as ${said})` : ""}. Expected ${current[1]} (${current[2]}).`,
     "no-match": "Didn't catch that. Try again.",
-    inconclusive: `Heard only a number ("${heard}") — couldn't tell if that was Urdu. Try saying it again, a bit more clearly.`,
+    inconclusive: onlyDigits && sttLang !== "ur-PK"
+      ? `Heard only a number ("${heard}"). In Roman-Urdu mode a bare number can't be told apart from English, so it isn't counted. Switch to Urdu speech, or say it again.`
+      : `Couldn't match "${heardText}" to a number. Not counted — try again, a bit more clearly.`,
     unsupported: "Speech recognition isn't supported in this browser. Try Chrome or Edge.",
     "mic-error": heard
       ? `Mic error: ${heard}. Check the microphone permission for this page.`
@@ -515,6 +729,225 @@ function FlashcardsTab({ tabBar }) {
   );
 }
 
+function PracticeTab({ tabBar }) {
+  const [level, setLevel] = useState("easy");
+  const [drill, setDrill] = useState(null); // array of numbers, or null
+  const [progress, setProgress] = useState(() => loadProgress());
+  const [current, setCurrent] = useState(() =>
+    pickNext(NUMBERS.filter((e) => LEVELS.easy.filter(e[0])), progress, null)
+  );
+  const [revealed, setRevealed] = useState(false);
+  const [showNumeral, setShowNumeral] = useState(false);
+  const [session, setSession] = useState({ attempts: 0, correct: 0, streak: 0, best: 0, missed: [] });
+  const [showSummary, setShowSummary] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const voice = useUrduVoice();
+
+  const pool = drill
+    ? NUMBERS.filter((e) => drill.includes(e[0]))
+    : NUMBERS.filter((e) => LEVELS[level].filter(e[0]));
+
+  const levelPool = (key) => NUMBERS.filter((e) => LEVELS[key].filter(e[0]));
+
+  // Picks the new card in the same update that changes the pool, so a stale
+  // card from the previous pool is never shown.
+  const startLevel = (key, prog) => {
+    setDrill(null);
+    setShowSummary(false);
+    setLevel(key);
+    setCurrent(pickNext(levelPool(key), prog, null));
+    setRevealed(false);
+  };
+
+  const startDrill = (list) => {
+    setDrill(list);
+    setShowSummary(false);
+    setCurrent(pickNext(NUMBERS.filter((e) => list.includes(e[0])), progress, null));
+    setRevealed(false);
+  };
+
+  const mark = (gotIt) => {
+    if (!current) return;
+    setConfirmReset(false);
+    const n = current[0];
+    const next = recordAttempt(progress, n, gotIt);
+    setProgress(next);
+    saveProgress(next);
+    setSession((s) => {
+      const streak = gotIt ? s.streak + 1 : 0;
+      return {
+        attempts: s.attempts + 1,
+        correct: s.correct + (gotIt ? 1 : 0),
+        streak,
+        best: Math.max(s.best, streak),
+        missed: gotIt || s.missed.includes(n) ? s.missed : [...s.missed, n],
+      };
+    });
+    setCurrent(pickNext(pool, next, n));
+    setRevealed(false);
+  };
+
+  const newSession = (prog) => {
+    setSession({ attempts: 0, correct: 0, streak: 0, best: 0, missed: [] });
+    startLevel(level, prog || progress);
+  };
+
+  const chooseLevel = (key) => startLevel(key, progress);
+
+  const resetProgress = () => {
+    if (!confirmReset) {
+      setConfirmReset(true);
+      return;
+    }
+    clearProgress();
+    setProgress({});
+    setConfirmReset(false);
+    newSession({});
+  };
+
+  const counts = { known: 0, learning: 0, new: 0 };
+  pool.forEach((e) => { counts[statusOf(progress[e[0]])] += 1; });
+
+  const accuracy = session.attempts ? Math.round((session.correct / session.attempts) * 100) : 0;
+
+  if (showSummary) {
+    const missedEntries = session.missed
+      .map((n) => NUMBERS.find((e) => e[0] === n))
+      .filter(Boolean);
+    return (
+      <div style={styles.page}>
+        <div style={styles.card}>
+          {tabBar}
+          <div style={styles.header}>
+            <div>
+              <div style={styles.eyebrow}>خلاصہ</div>
+              <h1 style={styles.title}>Session summary</h1>
+            </div>
+          </div>
+          <div style={styles.summaryGrid}>
+            <Stat label="Accuracy" value={`${accuracy}%`} />
+            <Stat label="Cards" value={`${session.correct}/${session.attempts}`} />
+            <Stat label="Best streak" value={session.best} />
+          </div>
+          {missedEntries.length > 0 ? (
+            <div style={styles.missedBox}>
+              <div style={styles.missedTitle}>Missed this session</div>
+              {missedEntries.map((e) => (
+                <div key={e[0]} style={styles.missedRow}>
+                  <span style={styles.missedNum}>{e[0]}</span>
+                  <span style={styles.missedUrdu}>{e[1]}</span>
+                  <span style={styles.missedRoman}>{e[2]}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={styles.statusBox}>
+              {session.attempts ? "Nothing missed this session." : "No cards answered yet."}
+            </div>
+          )}
+          <div style={styles.practiceActions}>
+            {missedEntries.length > 0 && (
+              <button
+                style={styles.primaryBtn}
+                onClick={() => startDrill([...session.missed])}
+              >
+                Drill missed ({missedEntries.length})
+              </button>
+            )}
+            <button style={styles.resetBtn} onClick={() => setShowSummary(false)}>Keep practicing</button>
+            <button style={styles.resetBtn} onClick={() => newSession()}>New session</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!current) return null;
+
+  return (
+    <div style={styles.page}>
+      <div style={styles.card}>
+        {tabBar}
+        <div style={styles.header}>
+          <div>
+            <div style={styles.eyebrow}>مشق</div>
+            <h1 style={styles.title}>Urdu Numbers — Practice</h1>
+          </div>
+          <div style={styles.statBlock}>
+            <Stat label="Score" value={`${session.correct}/${session.attempts}`} />
+            <Stat label="Streak" value={session.streak} accent={session.streak >= 3} />
+          </div>
+        </div>
+
+        <div style={styles.levelRow}>
+          {Object.entries(LEVELS).map(([key, cfg]) => (
+            <button
+              key={key}
+              onClick={() => chooseLevel(key)}
+              style={{ ...styles.levelBtn, ...(!drill && level === key ? styles.levelBtnActive : {}) }}
+            >
+              {cfg.label}
+            </button>
+          ))}
+        </div>
+
+        {drill && (
+          <div style={styles.drillBanner}>
+            Drilling {drill.length} missed number{drill.length === 1 ? "" : "s"} ·{" "}
+            <span style={styles.drillLink} onClick={() => startLevel(level, progress)}>back to {LEVELS[level].label}</span>
+          </div>
+        )}
+
+        <div style={styles.flashCard}>
+          <div style={styles.numberDisplay}>{current[0]}</div>
+          {showNumeral && <div style={styles.numeralHint}>{toUrduNumeral(current[0])}</div>}
+          {revealed ? (
+            <div style={styles.flashAnswer}>
+              <div style={styles.flashUrdu}>{current[1]}</div>
+              <div style={styles.flashRoman}>{current[2]}</div>
+              {voice && (
+                <button style={styles.langBtn} onClick={() => speakUrdu(current[1], voice)}>🔊 Listen</button>
+              )}
+            </div>
+          ) : (
+            <div style={styles.flashHint}>Say it aloud in Urdu, then check</div>
+          )}
+        </div>
+
+        {revealed ? (
+          <div style={styles.practiceActions}>
+            <button style={styles.missBtn} onClick={() => mark(false)}>✗ Missed it</button>
+            <button style={styles.gotBtn} onClick={() => mark(true)}>✓ Got it</button>
+          </div>
+        ) : (
+          <div style={styles.practiceActions}>
+            <button style={styles.primaryBtn} onClick={() => setRevealed(true)}>Show answer</button>
+          </div>
+        )}
+
+        <div style={styles.langRow}>
+          <button
+            onClick={() => setShowNumeral((v) => !v)}
+            style={{ ...styles.langBtn, ...(showNumeral ? styles.langBtnActive : {}) }}
+          >
+            Urdu numeral hint
+          </button>
+          <button style={styles.langBtn} onClick={() => setShowSummary(true)}>End session</button>
+        </div>
+
+        <div style={styles.accuracyRow}>
+          {drill ? "Drill set" : LEVELS[level].label}: {counts.known} known · {counts.learning} learning · {counts.new} new
+        </div>
+        <div style={{ ...styles.flashShuffleRow, marginTop: 14 }}>
+          <button style={styles.resetBtn} onClick={resetProgress}>
+            {confirmReset ? "Tap again to erase saved progress" : "Reset saved progress"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Stat({ label, value, accent }) {
   return (
     <div style={styles.stat}>
@@ -552,7 +985,7 @@ const styles = {
   resetBtn: { background: "transparent", border: "1px solid #DDD4C7", borderRadius: 3, padding: "10px 14px", fontSize: 13, color: "#8A7F6A", cursor: "pointer", fontFamily: "inherit" },
   accuracyRow: { marginTop: 14, textAlign: "center", fontSize: 11, color: "#B5A98F", letterSpacing: 0.5 },
   tabBarRow: { display: "flex", gap: 8, marginBottom: 18 },
-  tabBarBtn: { flex: 1, padding: "8px 10px", fontSize: 13, fontWeight: 600, borderRadius: 3, border: "1px solid #DDD4C7", background: "#F7F3EA", color: "#8A7F6A", cursor: "pointer", fontFamily: "inherit" },
+  tabBarBtn: { flex: 1, padding: "8px 4px", fontSize: 12, fontWeight: 600, borderRadius: 3, border: "1px solid #DDD4C7", background: "#F7F3EA", color: "#8A7F6A", cursor: "pointer", fontFamily: "inherit" },
   tabBarBtnActive: { background: "#5B7F52", color: "#FFFFFF", borderColor: "#5B7F52" },
   flashCard: { cursor: "pointer", textAlign: "center", border: "1px solid #DDD4C7", borderRadius: 4, padding: "28px 16px", marginBottom: 18, background: "#F7F3EA", minHeight: 140, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" },
   flashAnswer: { display: "flex", flexDirection: "column", alignItems: "center", gap: 4 },
@@ -561,27 +994,44 @@ const styles = {
   flashHint: { fontSize: 13, color: "#B5A98F" },
   flashNav: { display: "flex", gap: 10, justifyContent: "center", alignItems: "center", marginBottom: 12 },
   flashShuffleRow: { display: "flex", justifyContent: "center" },
+  practiceActions: { display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap", marginBottom: 14 },
+  gotBtn: { flex: 1, padding: "12px 10px", fontSize: 15, fontWeight: 600, borderRadius: 3, border: "none", background: "#5B7F52", color: "#FFFFFF", cursor: "pointer", fontFamily: "inherit" },
+  missBtn: { flex: 1, padding: "12px 10px", fontSize: 15, fontWeight: 600, borderRadius: 3, border: "none", background: "#B5493B", color: "#FFFFFF", cursor: "pointer", fontFamily: "inherit" },
+  numeralHint: { fontSize: 22, color: "#8A7F6A", marginTop: 4 },
+  drillBanner: { fontSize: 12, textAlign: "center", color: "#8A3327", background: "#F5E2DE", border: "1px solid #B5493B", borderRadius: 4, padding: "6px 8px", marginBottom: 14 },
+  drillLink: { textDecoration: "underline", cursor: "pointer" },
+  summaryGrid: { display: "flex", justifyContent: "space-around", marginBottom: 18 },
+  missedBox: { border: "1px solid #DDD4C7", borderRadius: 4, background: "#F7F3EA", padding: "10px 12px", marginBottom: 16, maxHeight: 260, overflowY: "auto" },
+  missedTitle: { fontSize: 11, letterSpacing: 0.5, textTransform: "uppercase", color: "#8A7F6A", marginBottom: 6 },
+  missedRow: { display: "flex", alignItems: "baseline", gap: 10, padding: "4px 0", borderTop: "1px solid #EFE9DC" },
+  missedNum: { width: 32, fontFamily: "monospace", fontWeight: 700 },
+  missedUrdu: { fontSize: 20, direction: "rtl", flex: 1, textAlign: "right" },
+  missedRoman: { fontSize: 12, color: "#8A7F6A", fontStyle: "italic", width: 90 },
 };
 
 function App() {
   const [activeTab, setActiveTab] = useState("quiz");
+  const tabs = [
+    ["flashcards", "📇 Flashcards"],
+    ["practice", "✅ Practice"],
+    ["quiz", "🎙 Quiz"],
+  ];
   const tabBar = (
     <div style={styles.tabBarRow}>
-      <button
-        onClick={() => setActiveTab("flashcards")}
-        style={{ ...styles.tabBarBtn, ...(activeTab === "flashcards" ? styles.tabBarBtnActive : {}) }}
-      >
-        📇 Flashcards
-      </button>
-      <button
-        onClick={() => setActiveTab("quiz")}
-        style={{ ...styles.tabBarBtn, ...(activeTab === "quiz" ? styles.tabBarBtnActive : {}) }}
-      >
-        🎙 Quiz
-      </button>
+      {tabs.map(([key, label]) => (
+        <button
+          key={key}
+          onClick={() => setActiveTab(key)}
+          style={{ ...styles.tabBarBtn, ...(activeTab === key ? styles.tabBarBtnActive : {}) }}
+        >
+          {label}
+        </button>
+      ))}
     </div>
   );
-  return activeTab === "quiz" ? <QuizTab tabBar={tabBar} /> : <FlashcardsTab tabBar={tabBar} />;
+  if (activeTab === "quiz") return <QuizTab tabBar={tabBar} />;
+  if (activeTab === "practice") return <PracticeTab tabBar={tabBar} />;
+  return <FlashcardsTab tabBar={tabBar} />;
 }
 
 try {
