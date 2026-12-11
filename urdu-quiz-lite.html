@@ -80,6 +80,101 @@ const LEVELS = {
   hard: { label: "70–100", filter: (n) => n >= 70 && n <= 100 },
 };
 
+// ---------- Custom range ----------
+const RANGE_KEY = "urduNums.range.v1";
+function loadRange() {
+  try {
+    const r = JSON.parse(localStorage.getItem(RANGE_KEY));
+    if (r && Number.isInteger(r.from) && Number.isInteger(r.to) && r.from >= 0 && r.to <= 100 && r.from <= r.to) {
+      return { from: r.from, to: r.to };
+    }
+  } catch (e) {}
+  return { from: 0, to: 29 };
+}
+function saveRange(r) {
+  try { localStorage.setItem(RANGE_KEY, JSON.stringify(r)); } catch (e) {}
+}
+function poolFor(level, range) {
+  const f = level === "custom"
+    ? (n) => n >= range.from && n <= range.to
+    : LEVELS[level].filter;
+  return NUMBERS.filter((e) => f(e[0]));
+}
+function levelLabel(level, range) {
+  return level === "custom" ? `${range.from}–${range.to}` : LEVELS[level].label;
+}
+// A very small custom range would make the speech matcher too easy to fool
+// (only one or two candidates to compare against), so it is checked against a
+// block of at least 10 neighbouring numbers. The quiz still asks only the range.
+function judgePool(pool) {
+  if (pool.length >= 10 || pool.length === 0) return pool;
+  const first = pool[0][0], last = pool[pool.length - 1][0];
+  const extra = 10 - pool.length;
+  const lo = Math.max(0, Math.min(first - Math.floor(extra / 2), 91));
+  return NUMBERS.filter((e) => (e[0] >= lo && e[0] < lo + 10) || (e[0] >= first && e[0] <= last));
+}
+
+// Shared level selector: three fixed ranges plus a Custom range with From/To boxes.
+function LevelPicker({ level, range, active, onPick }) {
+  const [fromTxt, setFromTxt] = useState(String(range.from));
+  const [toTxt, setToTxt] = useState(String(range.to));
+  const parse = (t) => (/^\d{1,3}$/.test(t.trim()) ? parseInt(t, 10) : NaN);
+  const f = parse(fromTxt), t = parse(toTxt);
+  const valid = f >= 0 && t <= 100 && f <= t;
+  const apply = (a, b) => {
+    const x = parse(a), y = parse(b);
+    if (x >= 0 && y <= 100 && x <= y) {
+      const r = { from: x, to: y };
+      saveRange(r);
+      onPick("custom", r);
+    }
+  };
+  const isCustom = active && level === "custom";
+  const inputStyle = { width: 64, padding: "6px 8px", fontSize: 14, borderRadius: 3, border: "1px solid #DDD4C7", background: "#FFFFFF", color: "#2E2A24", fontFamily: "inherit", textAlign: "center" };
+  return (
+    <div style={{ marginBottom: 24 }}>
+      <div style={{ ...styles.levelRow, marginBottom: isCustom ? 10 : 0 }}>
+        {Object.entries(LEVELS).map(([key, cfg]) => (
+          <button
+            key={key}
+            onClick={() => onPick(key, range)}
+            style={{ ...styles.levelBtn, ...(active && level === key ? styles.levelBtnActive : {}) }}
+          >
+            {cfg.label}
+          </button>
+        ))}
+        <button
+          onClick={() => (valid ? apply(fromTxt, toTxt) : onPick("custom", range))}
+          style={{ ...styles.levelBtn, ...(isCustom ? styles.levelBtnActive : {}) }}
+        >
+          Custom
+        </button>
+      </div>
+      {isCustom && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, flexWrap: "wrap", fontSize: 13, color: "#5A5346" }}>
+          <span>From</span>
+          <input
+            type="text" inputMode="numeric" value={fromTxt} aria-label="From number"
+            style={inputStyle}
+            onChange={(e) => { setFromTxt(e.target.value); apply(e.target.value, toTxt); }}
+          />
+          <span>to</span>
+          <input
+            type="text" inputMode="numeric" value={toTxt} aria-label="To number"
+            style={inputStyle}
+            onChange={(e) => { setToTxt(e.target.value); apply(fromTxt, e.target.value); }}
+          />
+          {!valid && (
+            <div style={{ width: "100%", textAlign: "center", color: "#9B4A3A", fontSize: 12 }}>
+              Enter whole numbers from 0 to 100, with From not above To.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ---------- Speech matching ----------
 // Approach: instead of asking "is this close to the target?", compare the
 // transcript against EVERY number in the current level and pick the nearest.
@@ -333,6 +428,7 @@ function speakUrdu(text, voice) {
 
 function QuizTab({ tabBar }) {
   const [level, setLevel] = useState("easy");
+  const [range, setRange] = useState(loadRange);
   const [pool, setPool] = useState([]);
   const [current, setCurrent] = useState(null);
   const [status, setStatus] = useState("idle");
@@ -357,8 +453,8 @@ function QuizTab({ tabBar }) {
   };
 
   const buildPool = useCallback(
-    () => NUMBERS.filter(([n]) => LEVELS[level].filter(n)),
-    [level]
+    () => poolFor(level, range),
+    [level, range]
   );
 
   const nextQuestion = useCallback((p, masteredSet) => {
@@ -382,7 +478,7 @@ function QuizTab({ tabBar }) {
     setMastered(new Set());
     nextQuestion(p, new Set());
     // eslint-disable-next-line
-  }, [level]);
+  }, [level, range]);
 
   useEffect(() => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -403,7 +499,7 @@ function QuizTab({ tabBar }) {
       const target = current;
       if (!target) return;
       const mode = sttLang === "ur-PK" ? "ur" : "en";
-      const result = judge(alternatives, target, pool, mode);
+      const result = judge(alternatives, target, judgePool(pool), mode);
       setHeard(alternatives[0]);
       setHeardList(alternatives);
       setSaid(result.said);
@@ -507,7 +603,7 @@ function QuizTab({ tabBar }) {
   const statusCopy = {
     idle: "Tap the mic and say the number in Urdu",
     listening: "Listening…",
-    correct: `Correct — I heard "${heard}"`,
+    correct: `Correct — ${current[1]} (${current[2]}). I heard "${heard}"`,
     wrong: `Not quite — I heard "${heardText}"${said !== null ? ` (read as ${said})` : ""}. Expected ${current[1]} (${current[2]}).`,
     "no-match": "Didn't catch that. Try again.",
     inconclusive: onlyDigits && sttLang !== "ur-PK"
@@ -535,17 +631,12 @@ function QuizTab({ tabBar }) {
           </div>
         </div>
 
-        <div style={styles.levelRow}>
-          {Object.entries(LEVELS).map(([key, cfg]) => (
-            <button
-              key={key}
-              onClick={() => setLevel(key)}
-              style={{ ...styles.levelBtn, ...(level === key ? styles.levelBtnActive : {}) }}
-            >
-              {cfg.label}
-            </button>
-          ))}
-        </div>
+        <LevelPicker
+          level={level}
+          range={range}
+          active={true}
+          onPick={(key, r) => { setRange(r); setLevel(key); }}
+        />
 
         <div style={styles.numberDisplay}>{current[0]}</div>
 
@@ -609,23 +700,22 @@ function QuizTab({ tabBar }) {
 
 function FlashcardsTab({ tabBar }) {
   const [level, setLevel] = useState("easy");
+  const [range, setRange] = useState(loadRange);
   // Default to always-shown, since that's better for learning mode.
   const [autoReveal, setAutoReveal] = useState(true);
-  const [pool, setPool] = useState(() =>
-    NUMBERS.filter(([n]) => LEVELS["easy"].filter(n))
-  );
+  const [pool, setPool] = useState(() => poolFor("easy", { from: 0, to: 29 }));
   const [order, setOrder] = useState(() => pool.map((_, i) => i));
   const [pos, setPos] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const showAnswer = autoReveal || revealed;
 
   useEffect(() => {
-    const p = NUMBERS.filter(([n]) => LEVELS[level].filter(n));
+    const p = poolFor(level, range);
     setPool(p);
     setOrder(p.map((_, i) => i));
     setPos(0);
     setRevealed(false);
-  }, [level]);
+  }, [level, range]);
 
   const shuffle = () => {
     setOrder((o) => {
@@ -669,17 +759,12 @@ function FlashcardsTab({ tabBar }) {
           </div>
         </div>
 
-        <div style={styles.levelRow}>
-          {Object.entries(LEVELS).map(([key, cfg]) => (
-            <button
-              key={key}
-              onClick={() => setLevel(key)}
-              style={{ ...styles.levelBtn, ...(level === key ? styles.levelBtnActive : {}) }}
-            >
-              {cfg.label}
-            </button>
-          ))}
-        </div>
+        <LevelPicker
+          level={level}
+          range={range}
+          active={true}
+          onPick={(key, r) => { setRange(r); setLevel(key); }}
+        />
 
         <div style={styles.langRow}>
           <button
@@ -731,6 +816,7 @@ function FlashcardsTab({ tabBar }) {
 
 function PracticeTab({ tabBar }) {
   const [level, setLevel] = useState("easy");
+  const [range, setRange] = useState(loadRange);
   const [drill, setDrill] = useState(null); // array of numbers, or null
   const [progress, setProgress] = useState(() => loadProgress());
   const [current, setCurrent] = useState(() =>
@@ -745,17 +831,17 @@ function PracticeTab({ tabBar }) {
 
   const pool = drill
     ? NUMBERS.filter((e) => drill.includes(e[0]))
-    : NUMBERS.filter((e) => LEVELS[level].filter(e[0]));
-
-  const levelPool = (key) => NUMBERS.filter((e) => LEVELS[key].filter(e[0]));
+    : poolFor(level, range);
 
   // Picks the new card in the same update that changes the pool, so a stale
   // card from the previous pool is never shown.
-  const startLevel = (key, prog) => {
+  const startLevel = (key, prog, rng) => {
+    const r = rng || range;
     setDrill(null);
     setShowSummary(false);
     setLevel(key);
-    setCurrent(pickNext(levelPool(key), prog, null));
+    setRange(r);
+    setCurrent(pickNext(poolFor(key, r), prog, null));
     setRevealed(false);
   };
 
@@ -792,7 +878,7 @@ function PracticeTab({ tabBar }) {
     startLevel(level, prog || progress);
   };
 
-  const chooseLevel = (key) => startLevel(key, progress);
+  const chooseLevel = (key, r) => startLevel(key, progress, r);
 
   const resetProgress = () => {
     if (!confirmReset) {
@@ -879,22 +965,17 @@ function PracticeTab({ tabBar }) {
           </div>
         </div>
 
-        <div style={styles.levelRow}>
-          {Object.entries(LEVELS).map(([key, cfg]) => (
-            <button
-              key={key}
-              onClick={() => chooseLevel(key)}
-              style={{ ...styles.levelBtn, ...(!drill && level === key ? styles.levelBtnActive : {}) }}
-            >
-              {cfg.label}
-            </button>
-          ))}
-        </div>
+        <LevelPicker
+          level={level}
+          range={range}
+          active={!drill}
+          onPick={chooseLevel}
+        />
 
         {drill && (
           <div style={styles.drillBanner}>
             Drilling {drill.length} missed number{drill.length === 1 ? "" : "s"} ·{" "}
-            <span style={styles.drillLink} onClick={() => startLevel(level, progress)}>back to {LEVELS[level].label}</span>
+            <span style={styles.drillLink} onClick={() => startLevel(level, progress)}>back to {levelLabel(level, range)}</span>
           </div>
         )}
 
@@ -936,7 +1017,7 @@ function PracticeTab({ tabBar }) {
         </div>
 
         <div style={styles.accuracyRow}>
-          {drill ? "Drill set" : LEVELS[level].label}: {counts.known} known · {counts.learning} learning · {counts.new} new
+          {drill ? "Drill set" : levelLabel(level, range)}: {counts.known} known · {counts.learning} learning · {counts.new} new
         </div>
         <div style={{ ...styles.flashShuffleRow, marginTop: 14 }}>
           <button style={styles.resetBtn} onClick={resetProgress}>
@@ -968,7 +1049,7 @@ const styles = {
   statValue: { fontSize: 18, fontWeight: 700, fontFamily: "monospace" },
   statLabel: { fontSize: 10, color: "#8A7F6A", letterSpacing: 0.5, textTransform: "uppercase" },
   levelRow: { display: "flex", gap: 8, marginBottom: 24 },
-  levelBtn: { flex: 1, padding: "6px 8px", fontSize: 12, borderRadius: 3, border: "1px solid #DDD4C7", background: "#F7F3EA", color: "#5A5346", cursor: "pointer", fontFamily: "inherit" },
+  levelBtn: { flex: 1, padding: "6px 2px", whiteSpace: "nowrap", fontSize: 12, borderRadius: 3, border: "1px solid #DDD4C7", background: "#F7F3EA", color: "#5A5346", cursor: "pointer", fontFamily: "inherit" },
   levelBtnActive: { background: "#2E2A24", color: "#F7F3EA", borderColor: "#2E2A24" },
   numberDisplay: { textAlign: "center", fontSize: 72, fontWeight: 700, color: "#2E2A24", fontFamily: "monospace", lineHeight: 1, marginBottom: 20 },
   warningBox: { fontSize: 11, color: "#8A3327", background: "#F5E2DE", border: "1px solid #B5493B", borderRadius: 4, padding: "8px 10px", marginBottom: 14, textAlign: "center" },
